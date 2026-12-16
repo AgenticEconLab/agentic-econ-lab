@@ -38,7 +38,12 @@ import math
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
-from .types import ConsistencyReport, UnverifiedNumber, VerifiedNumber
+from .types import (
+    ConsistencyReport, MatchCandidate, MatchDiagnostic, MatchLocation,
+    UnverifiedNumber, VerifiedNumber,
+)
+
+_Locations = Dict[float, List[MatchLocation]]
 
 # A pattern that matched inside DOIs and hashes ("...2020.4e903", "439e62711") would parse
 # them as inf, and inf would "verify" many numbers. A number must therefore stand alone: not preceded by a word character, '.' or '/' (so DOI segments, URL paths
@@ -113,11 +118,16 @@ def _string_values(s: str) -> List[float]:
 
 
 def _walk_numbers(obj: Any, pool: Set[float], label: str = "",
-                  prov: Optional[Dict[float, Set[str]]] = None, parent: str = "") -> None:
-    def _add(x: float) -> None:
+                  prov: Optional[Dict[float, Set[str]]] = None, parent: str = "",
+                  locations: Optional[_Locations] = None, pointer: str = "",
+                  is_key: bool = False) -> None:
+    def _add(x: float, path: str = pointer) -> None:
         if not math.isfinite(x):          # inf/nan never enter the pool
             return
         pool.add(x)
+        if locations is not None:
+            locations.setdefault(x, []).append(MatchLocation(
+                source=label, pointer=path, is_key=is_key))
         if prov is not None and label:
             prov.setdefault(x, set()).add(label)
 
@@ -133,14 +143,17 @@ def _walk_numbers(obj: Any, pool: Set[float], label: str = "",
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
-            _walk_numbers(str(k), pool, label, prov)   # numeric keys (e.g. {"2020": ...})
+            child = (pointer + "/" + str(k).replace("~", "~0").replace("/", "~1")
+                     if locations is not None else "")
+            _walk_numbers(str(k), pool, label, prov, locations=locations,
+                          pointer=child, is_key=True)
             if str(k) in _LLM_TEXT_KEYS and _is_free_text(v):
                 continue                          # never pool LLM narration
             if (str(k) in _RANGE_KEYS and isinstance(v, str) and _NUM_LIST_RE.fullmatch(v)
                     and not _NUMERIC_STR_RE.fullmatch(v)):     # '1,234' is one number
                 for t in re.findall(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", v):
                     try:
-                        _add(float(t))
+                        _add(float(t), child)
                     except ValueError:
                         pass
                 continue
@@ -149,14 +162,15 @@ def _walk_numbers(obj: Any, pool: Set[float], label: str = "",
                 # verbatim ("S&P 500", "Covid-19"): its numbers are names, not estimates
                 for t in _NUM_RE.findall(v):
                     try:
-                        _add(float(t.replace(",", "")))
+                        _add(float(t.replace(",", "")), child)
                     except ValueError:
                         pass
                 continue
-            _walk_numbers(v, pool, label, prov, parent=str(k))
+            _walk_numbers(v, pool, label, prov, parent=str(k), locations=locations, pointer=child)
     elif isinstance(obj, (list, tuple)):
-        for v in obj:
-            _walk_numbers(v, pool, label, prov, parent=parent)
+        for index, v in enumerate(obj):
+            _walk_numbers(v, pool, label, prov, parent=parent, locations=locations,
+                          pointer=f"{pointer}/{index}" if locations is not None else "")
 
 
 def artifact_number_pool(artifacts: Iterable[Any]) -> Set[float]:
@@ -287,7 +301,8 @@ def _sig_round(x: float, sig: int) -> float:
 
 
 def _match(v: float, pool: Set[float],
-           allow_percent: bool = True, printed: Optional[str] = None) -> Optional[Tuple[str, float]]:
+           allow_percent: bool = True, printed: Optional[str] = None,
+           candidates: Optional[List[Tuple[str, float]]] = None) -> Optional[Tuple[str, float]]:
     """How ``v`` matches the pool: ``(kind, matched_pool_value)``, preferring an exact match
     over a rounding, significant-figure, or percent-scaling match; None if it does not.
     Percent scaling is tried only when ``allow_percent`` (the number was printed as a
@@ -321,10 +336,14 @@ def _match(v: float, pool: Set[float],
                     if math.isfinite(scaled) and round(scaled, _decimals(printed if printed is not None else v)) == v:
                         kind = "percent_scaling"
                         break
+        if kind is not None and candidates is not None:
+            candidates.append((kind, p))
         if kind is not None and (best is None or rank[kind] < rank[best[0]]):
             best = (kind, p)
-            if kind == "exact":
+            if kind == "exact" and candidates is None:
                 break
+    if candidates is not None:
+        candidates.sort(key=lambda item: (rank[item[0]], item[1]))
     return best
 
 
@@ -341,12 +360,30 @@ def check_consistency(report_text: str, artifacts: "Mapping[str, Any] | Iterable
                       small_int_floor: int = 12) -> ConsistencyReport:
     """``artifacts``: a mapping ``{artifact_name: artifact}`` (preferred: verified numbers then
     record the artifacts their value occurs in) or a plain iterable (labelled by position)."""
+    return _check(report_text, artifacts, small_int_floor, None)
+
+
+def diagnose_matches(report_text: str, artifacts: "Mapping[str, Any] | Iterable[Any]",
+                     small_int_floor: int = 12) -> List[MatchDiagnostic]:
+    """Explain every non-exempt number without changing consistency verdicts.
+
+    List distinct compatible values by match priority then numeric value. An empty
+    list of candidates means no match. Source paths cannot establish claim support.
+    """
+    diagnostics: List[MatchDiagnostic] = []
+    _check(report_text, artifacts, small_int_floor, diagnostics)
+    return diagnostics
+
+
+def _check(report_text: str, artifacts: "Mapping[str, Any] | Iterable[Any]",
+           small_int_floor: int, diagnostics: Optional[List[MatchDiagnostic]]) -> ConsistencyReport:
+    locations: Optional[_Locations] = {} if diagnostics is not None else None
     named = (list(artifacts.items()) if isinstance(artifacts, Mapping)
              else [(f"artifact[{i}]", a) for i, a in enumerate(artifacts)])
     pool: Set[float] = set()
     prov: Dict[float, Set[str]] = {}
     for label, art in named:
-        _walk_numbers(art, pool, label, prov)
+        _walk_numbers(art, pool, label, prov, locations=locations)
     numbers = _extract(report_text)
     if not numbers:
         return ConsistencyReport(verdict="empty")
@@ -356,7 +393,17 @@ def check_consistency(report_text: str, artifacts: "Mapping[str, Any] | Iterable
                                                    small_int_floor):
             report.skipped_small_ints += 1
             continue
-        hit = _match(v, pool, allow_percent=is_pct, printed=m.group(0))
+        matches: Optional[List[Tuple[str, float]]] = [] if diagnostics is not None else None
+        hit = _match(v, pool, allow_percent=is_pct, printed=m.group(0), candidates=matches)
+        if diagnostics is not None and locations is not None and matches is not None:
+            start = m.start()
+            if v < 0 and start and report_text[start - 1] in "−–" and not m.group(0).startswith("-"):
+                start -= 1
+            diagnostics.append(MatchDiagnostic(
+                printed=report_text[start:m.end()], offset=start,
+                candidates=[MatchCandidate(match=k, matched_value=x, locations=sorted(
+                    locations[x], key=lambda loc: (loc.source, loc.pointer, loc.is_key)))
+                    for k, x in matches]))
         if hit is not None:
             kind, p = hit
             srcs = sorted(prov.get(p, set()))
