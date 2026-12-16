@@ -47,6 +47,32 @@ class UnverifiedNumber(BaseModel):
     context: str                                 # +/- chars around the number in the draft
 
 
+class MatchLocation(BaseModel):
+    """JSON Pointer within a named artifact. Numeric keys refer to the key itself."""
+    source: str
+    pointer: str
+    is_key: bool = False
+
+
+class MatchCandidate(BaseModel):
+    """One distinct compatible pool value and all its source locations."""
+    matched_value: float
+    match: Literal["exact", "rounding", "significant_figures", "percent_scaling"]
+    locations: List[MatchLocation]
+
+
+class MatchDiagnostic(BaseModel):
+    """Candidates for one non-exempt printed number, in report order."""
+    printed: str
+    offset: int
+    candidates: List[MatchCandidate]
+
+    @property
+    def ambiguous(self) -> bool:
+        """True when multiple distinct values match, regardless of source count."""
+        return len(self.candidates) > 1
+
+
 class VerifiedNumber(BaseModel):
     """A draft number that matched a value in the source artifacts. The check is value
     occurrence, not claim-level support: ``sources`` are the artifacts in which the matched

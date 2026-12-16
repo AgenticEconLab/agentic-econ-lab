@@ -4,7 +4,7 @@
 number-consistency check — the LLM writes narrative, the harness writes numbers."""
 
 from .assemble import assemble_report, collect_limitations, derived_numbers, render_spec_terms
-from .consistency import artifact_number_pool, check_consistency, extract_numbers
+from .consistency import artifact_number_pool, check_consistency, diagnose_matches, extract_numbers
 from .figures import make_figures
 from .formatting import build_availability_statement, format_for_journal
 from .interpret import interpret_estimation
@@ -21,7 +21,7 @@ from .types import (
 
 __all__ = [
     "assemble_report", "collect_limitations", "derived_numbers", "render_spec_terms",
-    "artifact_number_pool", "check_consistency", "extract_numbers",
+    "artifact_number_pool", "check_consistency", "diagnose_matches", "extract_numbers",
     "make_figures", "interpret_estimation",
     "build_availability_statement", "format_for_journal", "shortlist_journals",
     "ConsistencyReport", "DraftingResult", "EffectSize",
